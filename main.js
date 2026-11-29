@@ -1,6 +1,5 @@
-/* H2AI website settings. Public company contact inbox. */
-const SITE_CONFIG = { contactEmail: "Chaitanyak@h2ai.in" };
-
+/* Configure the deployed Google Apps Script /exec URL. Do not put secrets here. */
+const SITE_CONFIG = { enquiryEndpoint: "https://script.google.com/macros/s/AKfycbwPiYl3UYnF0sSf9T5SzpzRDU7BmOnimjy9QPbC8qYZD5TNP3XnI5Ws87V8ubzxIwq_/exec", previewMode: false };
 (() => {
   const menu = document.querySelector('.menu-toggle');
   const nav = document.getElementById('site-nav');
@@ -25,44 +24,57 @@ const SITE_CONFIG = { contactEmail: "Chaitanyak@h2ai.in" };
   document.getElementById('year').textContent = new Date().getFullYear();
 
   const form = document.getElementById('enquiry-form');
-  const interest = document.getElementById('interest');
   const status = document.getElementById('form-status');
-  const panel = document.getElementById('draft-panel');
-  const draft = document.getElementById('draft-text');
-  const copy = document.getElementById('copy-draft');
-  const email = SITE_CONFIG.contactEmail.trim();
-  form.querySelector('button[type=submit]').disabled = false;
-  const hasEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  if (hasEmail) {
-    document.getElementById('form-note').textContent = 'Opens your email app with a draft. Nothing is sent until you send the email.';
-    form.querySelector('button[type=submit]').innerHTML = 'Open email draft <span aria-hidden="true">↗</span>';
-  }
+  const submit = form.querySelector('button[type=submit]');
+  const phone = document.getElementById('phone');
+  const interest = document.getElementById('interest');
+  const messageField = document.getElementById('message');
+  const interests = ['training', 'consulting', 'both', 'other'];
   document.querySelectorAll('[data-interest]').forEach(link => link.addEventListener('click', () => {
-    interest.value = link.dataset.interest;
-    panel.hidden = true;
-    status.textContent = '';
+    if (!busy) { interest.value = link.dataset.interest; interest.dispatchEvent(new Event('change', {bubbles:true})); }
   }));
-  form.addEventListener('input', () => { panel.hidden = true; status.textContent = ''; });
-  form.addEventListener('submit', event => {
+  const endpoint = SITE_CONFIG.enquiryEndpoint.trim();
+  const configured = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(endpoint);
+  const preview = SITE_CONFIG.previewMode;
+  let busy = false, pendingId = '', pendingKey = '';
+  function show(message, state = '') { status.textContent = message; status.dataset.state = state; }
+  function validPhone(value) { const digits = value.replace(/\D/g, ''); return /^\+?[0-9 ()-]+$/.test(value) && digits.length >= 7 && digits.length <= 15; }
+  function requestId() { return globalThis.crypto?.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join(''); }
+  if (preview) {
+    submit.disabled = false;
+    show('Preview only — sample submissions are not saved.');
+    document.getElementById('form-note').textContent = 'Preview mode. Please use sample details only; nothing is sent or stored.';
+  } else if (configured) submit.disabled = false;
+  else show('Online enquiries are not yet available. Please contact us by phone or WhatsApp.');
+  form.addEventListener('input', () => { phone.setCustomValidity(''); messageField.setCustomValidity(''); if (!busy && (configured || preview)) show(preview ? 'Preview only — sample submissions are not saved.' : ''); });
+  form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!form.reportValidity()) return;
+    if (busy || (!configured && !preview)) return;
     const data = new FormData(form);
-    const selected = interest.options[interest.selectedIndex].text;
-    const subject = `H2AI enquiry — ${selected}`;
-    const body = `Hello H2AI,\n\nI am interested in ${selected.toLowerCase()}.\n\n${String(data.get('message')).trim()}\n\nRegards,\n${String(data.get('name')).trim()}\n${String(data.get('email')).trim()}`;
-    draft.value = `Subject: ${subject}\n\n${body}`;
-    panel.hidden = false;
-    if (hasEmail) {
-      status.textContent = 'Your draft is ready. If your email app does not open, copy the enquiry below.';
-      window.location.href = `mailto:${email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-    } else { status.textContent = 'Your draft is ready to copy. No enquiry has been sent.'; }
-    draft.focus({preventScroll:true});
-  });
-  copy.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(draft.value); status.textContent = 'Enquiry copied to clipboard.'; }
-    catch { draft.focus(); draft.select(); status.textContent = 'Select and copy the draft using your device’s copy command.'; }
-  });
-  document.getElementById('edit-draft').addEventListener('click', () => {
-    panel.hidden = true; status.textContent = ''; document.getElementById('name').focus();
+    const name = String(data.get('name')).trim(), email = String(data.get('email')).trim(), number = String(data.get('phone')).trim();
+    const topic = String(data.get('interest') || ''), message = String(data.get('message') || '').trim();
+    if (!name) { show('Please enter your name.', 'error'); document.getElementById('name').focus(); return; }
+    phone.setCustomValidity(validPhone(number) ? '' : 'Please enter a valid phone number (7–15 digits).');
+    messageField.setCustomValidity(message ? '' : 'Please tell us how we can help.');
+    if (!form.reportValidity() || !interests.includes(topic)) return;
+    if (preview) { show('Preview complete. No information was transmitted or stored.', 'success'); form.reset(); return; }
+    const key = JSON.stringify([name,email,number,topic,message]);
+    if (key !== pendingKey || !pendingId) { pendingKey = key; pendingId = requestId(); }
+    const body = new URLSearchParams({ name, email, phone: number, interest: topic, message, website: String(data.get('website') || ''), requestId: pendingId });
+    busy = true; submit.disabled = true; form.setAttribute('aria-busy','true');
+    const fields = [...form.querySelectorAll('input, textarea')]; fields.forEach(el => el.readOnly = true); interest.disabled = true;
+    submit.textContent = 'Submitting…'; show('');
+    const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 25000);
+    try {
+      const response = await fetch(endpoint, { method: 'POST', body, credentials: 'omit', redirect: 'follow', signal: controller.signal });
+      if (!response.ok) throw new Error('HTTP error');
+      const result = await response.json();
+      if (result.ok !== true || result.requestId !== pendingId) throw new Error('Unconfirmed submission');
+      form.reset(); pendingId = ''; pendingKey = ''; show('Thank you! Your details have been received. Our team will be in touch.', 'success');
+    } catch {
+      show('We could not confirm your submission. Please retry or contact us by phone or WhatsApp. Your details remain in the form.', 'error');
+    } finally {
+      clearTimeout(timeout); busy = false; fields.forEach(el => el.readOnly = false); interest.disabled = false; form.removeAttribute('aria-busy'); submit.disabled = false; submit.innerHTML = 'Submit enquiry <span aria-hidden="true">↗</span>';
+    }
   });
 })();
